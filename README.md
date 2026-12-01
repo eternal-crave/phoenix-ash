@@ -1,210 +1,51 @@
 # Phoenix Ash
 
-A Unity-based top-down shooter game featuring weapon progression, enemy waves, and score-based gameplay.
+A 2D shooter for touch screens in Unity. Touch or drag to turn the player; it fires on its own whenever an enemy is in its line of fire. Enemies appear in the upper half of the screen and head for the player, every enemy that reaches the death zone costs health, and new weapons unlock as the score grows.
 
-## Overview
+## Architecture
 
-Phoenix Ash is a 2D top-down shooter where players fight waves of enemies using various weapons. The game features a progression system where new weapons unlock as players achieve higher scores, creating an engaging gameplay loop.
+Everything is bound in one Zenject installer, [`BootstrapInstaller`](Assets/Scripts/Installers/BootstrapInstaller.cs), on the `SceneContext` in `Main.unity`. Bullets and enemies are created and reused through a generic factory and pool written for this project, in [`Assets/Scripts/Core/`](Assets/Scripts/Core).
 
-## Features
-
-### Core Gameplay
-- **Player Combat**: Control a player character that can shoot at enemies
-- **Enemy Waves**: Enemies spawn periodically from screen edges
-- **Weapon System**: Multiple weapon types with different firing patterns:
-  - **Single Weapon**: Basic single-shot weapon
-  - **Queue Weapon**: Rapid-fire weapon
-  - **Shotgun Weapon**: Spread-shot weapon
-- **Weapon Unlocking**: New weapons unlock based on score milestones
-- **Score System**: Track current score and high score
-- **Death Zones**: Areas that eliminate units on contact
-
-### Technical Systems
-
-#### Core Architecture
-- **Dependency Injection**: Uses [Zenject] for dependency injection and IoC container
-- **Factory System**: Generic factory pattern for creating game objects
-- **Object Pooling**: Efficient object pooling system for bullets and enemies
-- **View System**: MVC-like view management system for UI screens
-- **Save System**: PlayerPrefs-based save system for persistent data
-
-#### Game Systems
-- **Game Flow Management**: Handles game state transitions (Start → Game → Game Over)
-- **Weapon Manager**: Manages weapon switching and unlocking
-- **Score Counter**: Tracks and manages player scores
-- **Gameplay Manager**: Orchestrates enemy spawning and game logic
-
-## Project Structure
-
-```
-Assets/
-├── Plugins/
-│   └── Zenject/              # Dependency injection framework
-├── Resources/                # Game resources
-│   ├── Bullets/             # Bullet prefabs
-│   ├── Config/              # Game configuration ScriptableObjects
-│   ├── GameplayProcessors/  # Gameplay processor assets
-│   ├── Prefabs/             # Game prefabs
-│   ├── Units/               # Player and Enemy prefabs
-│   ├── ViewPrefabs/         # UI view prefabs
-│   └── Weapons/             # Weapon ScriptableObject assets
-├── Scenes/                  # Unity scenes
-│   ├── Main.unity          # Main game scene
-│   └── Test.unity          # Test scene
-└── Scripts/                 # Source code
-    ├── Core/               # Core systems
-    │   ├── Factory/        # Factory pattern implementation
-    │   ├── PoolSystem/     # Object pooling system
-    │   ├── SaveSystem/     # Save/load system
-    │   ├── ScoreSystem/    # Score management
-    │   ├── UnitSystem/     # Unit interfaces (damage, etc.)
-    │   └── ViewSystem/     # View management system
-    ├── Factories/          # Concrete factory implementations
-    ├── GameConfiguration/  # Game configuration ScriptableObjects
-    ├── GameFlow/           # Game flow and state management
-    ├── Installers/         # Zenject installers
-    ├── Units/              # Player and Enemy scripts
-    ├── Views/              # UI view implementations
-    └── Weapons/            # Weapon system implementation
+```mermaid
+flowchart TB
+  INST[BootstrapInstaller] -->|"binds each as IFactoryMarker"| FACT["BulletFactory, EnemyFactory<br/>Factory#lt;T#gt;"]
+  FACT -->|"injected as a list"| FM[FactoryManager]
+  PM[PoolManager] -->|"GetFactory#lt;T#gt;()"| FM
+  PM -->|"first request for T"| BP["BasePool#lt;T#gt;"]
+  BP -->|"Create()"| FACT
+  BP -->|"hands out"| OBJ["Bullet, Enemy<br/>IPoolObject"]
+  OBJ -.->|"OnDeactivation"| BP
+  GF[GameFlow] -->|"OnGameStart, OnEndGame"| GPM[GameplayManager]
+  GPM -->|"Get#lt;Enemy#gt;()"| PM
+  WM[WeaponManager] -->|"GetPool#lt;Bullet#gt;()"| PM
+  WM -->|"Init(bullet pool)"| W["Weapon assets<br/>Single, Queue, ShotGun"]
 ```
 
-## Requirements
+## Design decisions
 
-- **Unity Version**: 6000.2.6f2 or compatible
+- **Factories are looked up by what they make.** Each factory is bound as `IFactoryMarker`; Zenject injects all of them into [`FactoryManager`](Assets/Scripts/Core/Factory/FactoryManager.cs) as a list, and `GetFactory<T>()` returns the one whose `ProductType` is `T`. [`Factory<T>`](Assets/Scripts/Core/Factory/Factory.cs) is the base; [`BulletFactory`](Assets/Scripts/Factories/BulletFactory.cs) and [`EnemyFactory`](Assets/Scripts/Factories/EnemyFactory.cs) load their prefab from `Resources` once and instantiate copies of it.
+  *Why:* a new pooled type needs one factory class and one `BindFactory<F>()` line in [`BootstrapInstaller`](Assets/Scripts/Installers/BootstrapInstaller.cs); the managers don't change.
 
-## Setup
+- **One pool per type, created on first request.** [`PoolManager`](Assets/Scripts/Core/PoolSystem/PoolManager.cs) keeps a `Dictionary<Type, IPool>` and builds a [`BasePool<T>`](Assets/Scripts/Core/PoolSystem/BasePool.cs) with the matching factory the first time a type is asked for. [`Pool<T>`](Assets/Scripts/Core/PoolSystem/Pool.cs) only accepts types that are both `IPoolObject` and factory products.
+  *Why:* callers write `poolManager.Get<Enemy>()` and never set a pool up by hand, and the generic constraints keep types that can't be pooled out at compile time.
 
-1. **Clone the repository**
-   ```bash
-   git clone <repository-url>
-   cd phoenix-ash
-   ```
+- **Pooled objects return themselves.** [`IPoolObject`](Assets/Scripts/Core/PoolSystem/IPoolObject.cs) has an `OnDeactivation` event. The pool subscribes when it hands an object out; [`Bullet`](Assets/Scripts/Weapons/Bullet.cs) and [`Enemy`](Assets/Scripts/Units/Enemy.cs) raise it in `Deactivate()` and then clear it.
+  *Why:* a bullet that leaves the screen or hits an enemy just deactivates itself and never needs a reference to the pool, and clearing the event stops handlers from piling up across reuses.
 
-2. **Open in Unity**
-   - Open Unity Hub
-   - Click "Add" and select the project folder
-   - Ensure Unity 6000.2.6f2 or compatible version is installed
-   - Open the project
+- **Weapons are ScriptableObject assets that share one bullet pool.** [`Weapon`](Assets/Scripts/Weapons/ScriptableWeaponsDeclaration/Weapon.cs) holds the fire rate and the bullet speed; [`SingleWeapon`](Assets/Scripts/Weapons/ScriptableWeaponsDeclaration/SingleWeapon.cs), [`QueueWeapon`](Assets/Scripts/Weapons/ScriptableWeaponsDeclaration/QueueWeapon.cs) (a burst) and [`ShotGunWeapon`](Assets/Scripts/Weapons/ScriptableWeaponsDeclaration/ShotGunWeapon.cs) (several bullets side by side) only override `Shoot`. [`WeaponManager`](Assets/Scripts/Weapons/WeaponManager.cs) loads them from `Resources/Weapons`, gives each the bullet pool and unlocks a weapon when the score reaches its threshold in [`GameConfig`](Assets/Scripts/GameConfiguration/GameConfig.cs).
+  *Why:* tuning a weapon or an unlock score is an asset edit, not a code change.
 
-3. **Configure the Scene**
-   - Open `Assets/Scenes/Main.unity`
+- **The screen order lives in one place.** [`GameFlow`](Assets/Scripts/GameFlow/GameFlow.cs) decides which view comes next (Start, Game, Game Over, then Start or Game again) and hands each view a callback for when it closes. [`ViewManager`](Assets/Scripts/Core/ViewSystem/ViewManager.cs) only returns the view instance the installer created, and [`GameplayManager`](Assets/Scripts/Views/GameView/GameplayManager.cs) starts and stops a round on `GameFlow.OnGameStart` and `OnEndGame`.
+  *Why:* views don't reference each other, so the flow can change without touching any screen.
 
-4. **Game Configuration**
-   - Configure `Assets/Resources/Config/GameConfig.asset`:
-     - Set default player weapon
-     - Configure enemy spawn interval
-     - Set points per enemy kill
-     - Configure weapon unlock thresholds
+## How it was made
 
-5. Play! :D
+Written by hand, without AI, between October and December 2022. The 2025 commits only upgrade the project to Unity 6 and update this README; the game code is unchanged since 2022.
 
-## Game Configuration
+## Getting started
 
-The game uses a ScriptableObject-based configuration system (`GameConfig`). Key settings include:
+1. Open the project in Unity 6000.2.6f2.
+2. Open `Assets/Scenes/Main.unity` and press Play. Click or drag in the Game view to aim.
+3. Tuning lives in `Assets/Resources/Config/GameConfig.asset`: the starting weapon, points per kill, the enemy spawn interval, the spawn offset from the screen edges, and the score that unlocks each weapon.
 
-- **Player Settings**:
-  - Default weapon type
-  
-- **Enemy Settings**:
-  - Points awarded per enemy kill
-  - Enemy creation interval (seconds)
-  - Creation offset from screen edges
-  
-- **Weapon Progression**:
-  - Score thresholds for weapon unlocks
-
-## Architecture Highlights
-
-### Dependency Injection
-The project uses Zenject for dependency injection, providing:
-- Loose coupling between systems
-- Easy testing and mocking
-- Centralized configuration in `BootstrapInstaller`
-
-### Object Pooling
-Efficient object pooling for frequently created/destroyed objects:
-- Bullets are pooled to reduce garbage collection
-- Enemies are pooled for better performance
-
-### Factory Pattern
-Generic factory system for creating game objects:
-- `BulletFactory`: Creates bullet instances
-- `EnemyFactory`: Creates enemy instances
-- Extensible for new object types
-
-### View System
-MVC-like view management:
-- `ViewManager`: Manages view lifecycle
-- Views: `StartView`, `GameView`, `GameOverView`
-- Clean separation between UI and game logic
-
-## Key Scripts
-
-### Core Systems
-- `GameFlow`: Manages game state and view transitions
-- `GameplayManager`: Handles enemy spawning and game logic
-- `WeaponManager`: Manages weapon switching and unlocking
-- `ScoreCounter`: Tracks player scores
-- `ViewManager`: Manages UI view lifecycle
-
-### Game Objects
-- `Player`: Player character controller
-- `Enemy`: Enemy AI and behavior
-- `Bullet`: Projectile behavior
-- `DeathZone`: Area that eliminates units
-
-### Weapons
-- `Weapon`: Base weapon class (ScriptableObject)
-- `SingleWeapon`: Single-shot weapon
-- `QueueWeapon`: Rapid-fire weapon
-- `ShotGunWeapon`: Spread-shot weapon
-
-<!--
-## Development Notes
-
-This section is reserved for ongoing developer notes, tips, and reminders. Use this area to document:
-- Current work-in-progress items
-- Known issues and quick fixes
-- Module integration notes
-- Design decisions or trade-offs to revisit
-
-Comment out or remove this section before public release.
--->
-
-### Best Practices
-- Separation of concerns: Core systems are independent and reusable
-- Dependency injection: All dependencies are injected via Zenject
-- ScriptableObject configuration: Game settings are data-driven
-- Object pooling: Used for frequently created/destroyed objects
-
-### Extensibility
-The architecture supports easy extension:
-- Add new weapons by creating ScriptableObject assets
-- Add new views by extending the `View` base class
-- Add new factories by implementing `IFactoryMarker`
-- Add new pools by extending `BasePool<T>`
-
-## License
-
-This project uses Zenject, which is licensed separately. Please refer to the Zenject license in `Assets/Plugins/Zenject/LICENSE.txt`.
-
-## Contributing
-
-When contributing to this project:
-1. Follow the existing code structure and patterns
-2. Use dependency injection for all dependencies
-3. Wrap reusable code into methods
-4. Maintain separation of concerns
-5. Add appropriate comments for complex logic
-
-## Future Improvements
-
-Potential areas for enhancement:
-- Audio system integration
-- Particle effects for weapon impacts
-- More weapon types and variations
-- Enemy AI improvements
-- Power-up system
-- Level progression system
-- Achievement system
-
+Built with Zenject (included in `Assets/Plugins/Zenject` under its own license), SerializableDictionary (in `Assets/SerializableDictionary`), TextMeshPro and Unity's 2D physics.
